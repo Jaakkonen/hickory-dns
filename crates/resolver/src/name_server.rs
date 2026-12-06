@@ -260,6 +260,16 @@ impl<P: ConnectionProvider> NameServer<P> {
                     // this transitions the state to failure, so the next acquire drops it
                     meta.set_status(Status::Failed);
 
+                    // A lost path (e.g. after a network change) breaks every transport to this
+                    // server, so drop them all and race the transports again on the new path.
+                    if matches!(error, NetError::Io(_) | NetError::Timeout)
+                        && self.races_transports(policy, cx)
+                    {
+                        for conn in self.connections.lock().await.iter() {
+                            conn.meta.set_status(Status::Failed);
+                        }
+                    }
+
                     // A reused connection the peer had already closed isn't a server fault.
                     // Reconnect and retry once without penalizing server selection. The resend
                     // is at-least-once; the resolver only sends read-only queries through this pool.
@@ -2866,6 +2876,34 @@ mod race_tests {
             .await
             .expect("query succeeds");
         assert_eq!(protocols_connected(&provider).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn races_again_after_the_path_is_lost() {
+        subscribe();
+
+        // The first query succeeds; the second one times out on the pooled connection.
+        let (ns, provider, cx) = dot_and_doh(VecDeque::from([None, Some(NetError::Timeout)]));
+
+        ns.clone()
+            .send(query(), ConnectionPolicy::default(), &cx)
+            .await
+            .expect("query succeeds");
+        ns.clone()
+            .send(query(), ConnectionPolicy::default(), &cx)
+            .await
+            .expect_err("query times out");
+        assert_eq!(protocols_connected(&provider).len(), 2);
+
+        // The timeout dropped both pooled connections, not just the one it was sent on.
+        ns.clone()
+            .send(query(), ConnectionPolicy::default(), &cx)
+            .await
+            .expect("query succeeds");
+        assert_eq!(
+            protocols_connected(&provider),
+            ["tls", "https", "tls", "https"]
+        );
     }
 }
 
