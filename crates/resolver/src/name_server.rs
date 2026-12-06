@@ -11,14 +11,18 @@ use std::{
     cmp,
     fmt::Debug,
     marker::PhantomData,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
         Arc,
         atomic::{AtomicU8, AtomicU32, Ordering},
     },
 };
 
-use futures_util::lock::Mutex as AsyncMutex;
+use futures_util::{
+    future::{BoxFuture, FutureExt, Shared},
+    lock::Mutex as AsyncMutex,
+    stream::{FuturesUnordered, StreamExt},
+};
 use parking_lot::Mutex as SyncMutex;
 #[cfg(test)]
 use tokio::time::{Duration, Instant};
@@ -52,7 +56,10 @@ use crate::{
 /// configured protocols, and will make new connections as needed.
 pub struct NameServer<P: ConnectionProvider> {
     config: NameServerConfig,
-    connections: AsyncMutex<Vec<ConnectionState<P>>>,
+    connections: Arc<AsyncMutex<Vec<ConnectionState<P>>>>,
+    /// Connection attempt over every configured encrypted transport, shared by
+    /// requests that find no usable connection. See [`Self::race_transports`].
+    transport_race: SyncMutex<Option<Shared<BoxFuture<'static, ()>>>>,
     /// Metrics related to opportunistic encryption probes.
     #[cfg(all(feature = "metrics", any(feature = "__tls", feature = "__quic")))]
     opportunistic_probe_metrics: ProbeMetrics,
@@ -131,7 +138,8 @@ impl<P: ConnectionProvider> NameServer<P> {
 
         Self {
             config,
-            connections: AsyncMutex::new(connections),
+            connections: Arc::new(AsyncMutex::new(connections)),
+            transport_race: SyncMutex::new(None),
             server_srtt: DecayingSrtt::new(Duration::from_micros(rand::random_range(1..32))),
             #[cfg(all(feature = "metrics", any(feature = "__tls", feature = "__quic")))]
             opportunistic_probe_metrics: ProbeMetrics::default(),
@@ -301,12 +309,7 @@ impl<P: ConnectionProvider> NameServer<P> {
                 )
             });
 
-            if let Some(conn) = policy.select_connection(
-                self.config.ip,
-                &*cx.transport_state().await,
-                &cx.opportunistic_encryption,
-                &connections,
-            ) {
+            if let Some(conn) = self.select_connection(policy, cx, &connections).await {
                 return Ok(ConnectedClient {
                     handle: conn.handle.clone(),
                     meta: self.meta(conn.protocol).clone(),
@@ -314,6 +317,33 @@ impl<P: ConnectionProvider> NameServer<P> {
                     reuse: ConnectionReuse::Reused,
                 });
             }
+        }
+
+        if self.races_transports(policy, cx) {
+            let race = {
+                let mut race = self.transport_race.lock();
+                match &*race {
+                    Some(race) if race.peek().is_none() => race.clone(),
+                    _ => race.insert(self.race_transports(policy, cx)).clone(),
+                }
+            };
+            race.await;
+
+            let connections = self.connections.lock().await;
+            return self
+                .select_connection(policy, cx, &connections)
+                .await
+                .map(|conn| ConnectedClient {
+                    handle: conn.handle.clone(),
+                    meta: self.meta(conn.protocol).clone(),
+                    protocol: conn.protocol,
+                    reuse: ConnectionReuse::Fresh,
+                })
+                .ok_or_else(|| {
+                    // Deprioritize the server, as for a failed request.
+                    self.server_srtt.record_failure();
+                    (NetError::NoConnections, None)
+                });
         }
 
         // Select connection config and update transport state (no lock)
@@ -376,6 +406,113 @@ impl<P: ConnectionProvider> NameServer<P> {
         self.meta(protocol).srtt.record_failure();
         // The server-wide SRTT, used as the pool's server ordering key.
         self.server_srtt.record_failure();
+    }
+
+    /// Select a usable existing connection.
+    ///
+    /// Servers that race transports use the earliest configured one that is connected, e.g. DoH3
+    /// whenever the network allows it and its DoH fallback otherwise.
+    async fn select_connection<'a>(
+        &self,
+        policy: ConnectionPolicy,
+        cx: &PoolContext,
+        connections: &'a [ConnectionState<P>],
+    ) -> Option<&'a ConnectionState<P>> {
+        if !self.races_transports(policy, cx) {
+            return policy.select_connection(
+                self.config.ip,
+                &*cx.transport_state().await,
+                &cx.opportunistic_encryption,
+                connections,
+            );
+        }
+
+        connections
+            .iter()
+            .filter(|conn| policy.allows_protocol(conn.protocol))
+            .min_by_key(|conn| self.protocols().position(|p| p == conn.protocol))
+    }
+
+    /// Whether new connections race all configured transports instead of using the preferred one.
+    ///
+    /// Applies when several encrypted transports are configured and opportunistic encryption is
+    /// off, e.g. DoH3 with a DoH fallback for networks that drop QUIC.
+    fn races_transports(&self, policy: ConnectionPolicy, cx: &PoolContext) -> bool {
+        let (mut allowed, mut encrypted) = (0, 0);
+        for protocol in self.protocols().filter(|p| policy.allows_protocol(*p)) {
+            allowed += 1;
+            encrypted += usize::from(protocol.is_encrypted());
+        }
+        !cx.opportunistic_encryption.is_enabled() && allowed > 1 && encrypted == allowed
+    }
+
+    /// Connect over every allowed transport at once, resolving when the first connects or all fail.
+    ///
+    /// Slower transports keep connecting in the background and join the pool, where
+    /// [`Self::select_connection`] prefers them by configured order. A transport the network
+    /// blocks only ends its own attempt, so it never stalls requests.
+    fn race_transports(
+        &self,
+        policy: ConnectionPolicy,
+        cx: &Arc<PoolContext>,
+    ) -> Shared<BoxFuture<'static, ()>> {
+        let ip = self.config.ip;
+        let configs = self
+            .config
+            .connections
+            .iter()
+            .filter(|config| policy.allows_protocol(config.protocol.to_protocol()));
+
+        // QUIC only logs send errors, so without a route its handshake waits for the idle
+        // timeout instead of failing like TCP does.
+        let unspecified = match ip {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        };
+        let port = configs.clone().next().map_or(0, |config| config.port);
+        if let Err(error) = std::net::UdpSocket::bind((unspecified, 0))
+            .and_then(|socket| socket.connect((ip, port)))
+        {
+            debug!(%ip, %error, "no route to name server");
+            return async {}.boxed().shared();
+        }
+
+        let mut attempts = configs
+            .filter_map(|config| {
+                let protocol = config.protocol.to_protocol();
+                let meta = self.meta(protocol).clone();
+                match self.connection_provider.new_connection(ip, config, cx) {
+                    Ok(conn) => Some(async move { (protocol, meta, conn.await) }),
+                    Err(error) => {
+                        debug!(%ip, ?protocol, %error, "failed to start connection");
+                        None
+                    }
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
+
+        let connections = self.connections.clone();
+        let mut spawner = self.connection_provider.runtime_provider().create_handle();
+        let mut background = spawner.clone();
+        let race = async move {
+            while let Some((protocol, meta, result)) = attempts.next().await {
+                if store_connection(&connections, ip, protocol, meta, result).await {
+                    // Release waiting requests; let the rest finish in the background.
+                    background.spawn_bg(async move {
+                        while let Some((protocol, meta, result)) = attempts.next().await {
+                            store_connection(&connections, ip, protocol, meta, result).await;
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+        .boxed()
+        .shared();
+
+        // Drive the race even when every waiting request is cancelled.
+        spawner.spawn_bg(race.clone());
+        race
     }
 
     pub(super) fn protocols(&self) -> impl Iterator<Item = Protocol> + '_ {
@@ -641,6 +778,30 @@ impl<P: ConnectionProvider> ProbeRequest<P> {
         {
             metrics.probe_budget.set(_prev + 1);
             metrics.record_probe_duration(proto, start.elapsed());
+        }
+    }
+}
+
+/// Adds a connection from [`NameServer::race_transports`] to the pool, returning whether it connected.
+async fn store_connection<P: ConnectionProvider>(
+    connections: &AsyncMutex<Vec<ConnectionState<P>>>,
+    ip: IpAddr,
+    protocol: Protocol,
+    meta: Arc<ConnectionMeta>,
+    result: Result<P::Conn, NetError>,
+) -> bool {
+    match result {
+        Ok(handle) => {
+            debug!(%ip, ?protocol, "connected");
+            connections
+                .lock()
+                .await
+                .push(ConnectionState::new(handle, meta, protocol));
+            true
+        }
+        Err(error) => {
+            debug!(%ip, ?protocol, %error, "failed to connect");
+            false
         }
     }
 }
@@ -2615,6 +2776,96 @@ mod reconnect_tests {
             .expect_err("a fresh connection failure must not be retried");
 
         assert_eq!(provider.new_connection_calls().len(), 1);
+    }
+}
+
+#[cfg(all(test, feature = "__https"))]
+mod race_tests {
+    use std::collections::VecDeque;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    use parking_lot::Mutex as SyncMutex;
+    use test_support::subscribe;
+
+    use super::mock_provider::MockProvider;
+    use super::{ConnectionPolicy, NameServer};
+    use crate::config::{ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverOpts};
+    use crate::connection_provider::TlsConfig;
+    use crate::name_server_pool::PoolContext;
+    use crate::net::NetError;
+    use crate::proto::op::{DnsRequest, DnsRequestOptions, Query};
+    use crate::proto::rr::{Name, RecordType};
+
+    fn query() -> DnsRequest {
+        DnsRequest::from_query(
+            Query::new(
+                Name::parse("www.example.com.", None).unwrap(),
+                RecordType::A,
+            ),
+            DnsRequestOptions::default(),
+        )
+    }
+
+    /// A name server with DoT and DoH configured, in that order, and a mock provider that
+    /// replays `send_outcomes` across the sends it receives.
+    fn dot_and_doh(
+        send_outcomes: VecDeque<Option<NetError>>,
+    ) -> (
+        Arc<NameServer<MockProvider>>,
+        MockProvider,
+        Arc<PoolContext>,
+    ) {
+        let provider = MockProvider {
+            send_outcomes: Arc::new(SyncMutex::new(send_outcomes)),
+            ..MockProvider::default()
+        };
+        let options = ResolverOpts::default();
+        let server_name: Arc<str> = Arc::from("dns.example.com");
+        let config = NameServerConfig::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            true,
+            vec![
+                ConnectionConfig::tls(server_name.clone()),
+                ConnectionConfig::https(server_name, None),
+            ],
+        );
+        let ns = Arc::new(NameServer::new([], config, &options, provider.clone()));
+        let cx = Arc::new(PoolContext::new(options, TlsConfig::new().unwrap()));
+        (ns, provider, cx)
+    }
+
+    fn protocols_connected(provider: &MockProvider) -> Vec<&'static str> {
+        provider
+            .new_connection_calls()
+            .into_iter()
+            .map(|(_, protocol)| match protocol {
+                ProtocolConfig::Tls { .. } => "tls",
+                ProtocolConfig::Https { .. } => "https",
+                other => panic!("unexpected protocol {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn connects_over_every_encrypted_transport() {
+        subscribe();
+
+        let (ns, provider, cx) = dot_and_doh(VecDeque::new());
+
+        ns.clone()
+            .send(query(), ConnectionPolicy::default(), &cx)
+            .await
+            .expect("query succeeds");
+        assert_eq!(protocols_connected(&provider), ["tls", "https"]);
+        assert_eq!(ns.connections.lock().await.len(), 2);
+
+        // Both connections are pooled, so later queries do not connect again.
+        ns.clone()
+            .send(query(), ConnectionPolicy::default(), &cx)
+            .await
+            .expect("query succeeds");
+        assert_eq!(protocols_connected(&provider).len(), 2);
     }
 }
 
